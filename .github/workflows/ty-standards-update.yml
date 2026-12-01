@@ -1,0 +1,82 @@
+name: ty-standards-update
+
+# Central replacement for per-repo Dependabot updates of `ty`: individual repositories ignore
+# `ty` in `.github/dependabot.yml` (enforced by `standards.py drift`), and this workflow checks
+# PyPI weekly for the newest stable `ty` release >= 7 days old and opens one PR here bumping
+# `[ty] version` in `standards.toml`. Once merged, run `python scripts/standards.py fanout`.
+on:
+  schedule:
+    - cron: "0 13 * * 1"  # Mondays 13:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ty-standards-update
+  cancel-in-progress: false
+
+jobs:
+  check-and-pr:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.14"
+
+      - name: Check PyPI for newer quarantined ty release
+        id: check
+        run: python scripts/ty_standards_update.py --min-age-days 7 --apply
+
+      - name: Open PR bumping standards.toml
+        if: steps.check.outputs.updated == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CURRENT_VER: ${{ steps.check.outputs.current }}
+          LATEST_VER: ${{ steps.check.outputs.latest }}
+          RELEASED_DATE: ${{ steps.check.outputs.released }}
+        run: |
+          set -euo pipefail
+          BRANCH="standards/ty-${LATEST_VER}"
+          EXISTING=$(gh pr list --state open --head "${BRANCH}" --json url --jq '.[0].url // ""')
+          if [ -n "${EXISTING}" ]; then
+            echo "PR already open for ${BRANCH}: ${EXISTING}"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "${BRANCH}"
+          git add standards.toml
+          git commit -m "chore(deps): bump standard ty from ${CURRENT_VER} to ${LATEST_VER}"
+
+          AUTH=$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" \
+            push --force-with-lease origin "HEAD:refs/heads/${BRANCH}"
+
+          gh pr create \
+            --base main \
+            --head "${BRANCH}" \
+            --title "chore(deps): bump standard ty from ${CURRENT_VER} to ${LATEST_VER}" \
+            --body "$(cat <<EOF
+          ## Summary
+
+          Bumps \`[ty] version\` in \`standards.toml\` from \`${CURRENT_VER}\` to \`${LATEST_VER}\` (released on PyPI on ${RELEASED_DATE}, clearing the 7-day supply-chain quarantine).
+
+          ## Next step after merging
+
+          Run fan-out locally to open synced PRs across all repositories that pin \`ty\`:
+
+          \`\`\`bash
+          python scripts/standards.py fanout --dry-run
+          python scripts/standards.py fanout
+          \`\`\`
+          EOF
+          )"

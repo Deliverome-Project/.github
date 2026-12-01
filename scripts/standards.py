@@ -56,6 +56,7 @@ DEFAULT_STANDARDS = HERE.parent / "standards.toml"
 # the standard's. Managed: the template lives beside standards.toml and every copy must match.
 HOOK = ".claude/hooks/ensure-uv.sh"
 SETTINGS = ".claude/settings.json"
+DEPENDABOT_FILES = {".github/dependabot.yml", ".github/dependabot.yaml"}
 HOOK_TEMPLATE = "managed/claude/ensure-uv.sh"
 HOOK_ENTRY = {"matcher": "startup|resume", "hooks": [
     {"type": "command", "command": 'bash "$CLAUDE_PROJECT_DIR"/.claude/hooks/ensure-uv.sh',
@@ -177,8 +178,8 @@ def relevant(path: str) -> bool:
     name = PurePosixPath(path).name
     if path.startswith(".github/workflows/") and name.endswith((".yml", ".yaml")):
         return True
-    return path in {HOOK, SETTINGS} or name in {"pyproject.toml", ".python-version", ".nvmrc",
-                                                "ruff.toml", ".ruff.toml"}
+    return path in {HOOK, SETTINGS, *DEPENDABOT_FILES} or name in {
+        "pyproject.toml", ".python-version", ".nvmrc", "ruff.toml", ".ruff.toml"}
 
 
 def _line_of(text: str, pos: int) -> int:
@@ -191,7 +192,7 @@ MYPY_VERSION = re.compile(r'(?m)^(python_version\s*=\s*["\'])(3\.\d+)(["\'])')
 REQUIRED_VERSION = re.compile(r'(?m)^(required-version\s*=\s*["\'][^"\']*?>=\s*)([\d.]+)')
 # ty listed as a dependency anywhere in a pyproject (project, optional or dependency groups):
 # "ty", "ty==0.0.102", "ty>=0.0.1", "ty[extra]==..."; not "typer", "types-requests"
-TY_DEPENDENCY = re.compile(r'(["\'])ty(?:\[[^\]]*\])?\s*([<>=!~][^"\';]*)?(?:;[^"\']*)?\1')
+TY_DEPENDENCY = re.compile(r'(["\'])(ty(?:\[[^\]]*\])?)\s*([<>=!~][^"\';\n]*)?(;[^\n]*?)?\1')
 # setup-python scalar: `python-version: "3.12"` (expressions such as ${{ matrix.python }} skip)
 PY_SCALAR = re.compile(r'(?m)^(\s*-?\s*python(?:-version)?:\s*)(["\']?)(3\.\d+)(\2)(\s*(?:#.*)?)$')
 # matrix flow list: `python: ['3.11', '3.12']`
@@ -239,7 +240,7 @@ def drift_pyproject(path: str, text: str, std: Standards, repo: str, has_lock: b
         out.append(Finding(path, 1, "uv required-version", "missing", f">={std.uv_minimum}"))
     if std.ty:
         for m in TY_DEPENDENCY.finditer(text):
-            spec = (m.group(2) or "").replace(" ", "")
+            spec = (m.group(3) or "").replace(" ", "")
             if spec != f"=={std.ty}":
                 out.append(Finding(path, _line_of(text, m.start()), "ty pin",
                                    f"ty{spec}" if spec else "ty (unpinned)", f"ty=={std.ty}"))
@@ -364,15 +365,215 @@ def drift_cloud_hook(files: dict[str, str], std: Standards) -> list[Finding]:
     return out
 
 
+def _ty_project_dirs(files: dict[str, str]) -> set[str]:
+    """Dependabot directory paths (e.g. '/', '/sub') for pyproject.toml files that list ty."""
+    dirs: set[str] = set()
+    for path, text in files.items():
+        if PurePosixPath(path).name == "pyproject.toml" and TY_DEPENDENCY.search(text):
+            parent = str(PurePosixPath(path).parent)
+            dirs.add("/" if parent == "." else "/" + parent.strip("/"))
+    return dirs
+
+
+def _norm_dependabot_dir(raw: str) -> str:
+    cleaned = raw.strip().strip("\"'").strip()
+    return "/" if cleaned in {"", "/"} else "/" + cleaned.strip("/")
+
+
+def _dependabot_uv_blocks(text: str) -> list[dict]:
+    """Parse `package-ecosystem: uv` entries in `.github/dependabot.yml` (stdlib only)."""
+    lines = text.splitlines(keepends=True)
+    updates_idx = None
+    updates_indent = 0
+    for i, line in enumerate(lines):
+        m = re.match(r"^(\s*)updates:\s*(?:#.*)?$", line)
+        if m:
+            updates_idx = i
+            updates_indent = len(m.group(1))
+            break
+    if updates_idx is None:
+        return []
+
+    # Find each list item under `updates:` (first non-blank/comment line sets item_indent).
+    item_indent = None
+    starts: list[int] = []
+    end_of_updates = len(lines)
+    for i in range(updates_idx + 1, len(lines)):
+        stripped = lines[i].lstrip(" ")
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(lines[i]) - len(stripped)
+        if indent <= updates_indent and not stripped.startswith("- "):
+            end_of_updates = i
+            break
+        if item_indent is None:
+            if not stripped.startswith("- "):
+                return []
+            item_indent = indent
+        if indent == item_indent and stripped.startswith("- "):
+            starts.append(i)
+
+    out: list[dict] = []
+    for idx, start in enumerate(starts):
+        end = starts[idx + 1] if idx + 1 < len(starts) else end_of_updates
+        block_lines = lines[start:end]
+        block = "".join(block_lines)
+        eco_m = re.search(r'(?m)^[ \t-]*package-ecosystem:\s*["\']?([^"\'#\s]+)["\']?', block)
+        if not eco_m or eco_m.group(1).lower() != "uv":
+            continue
+
+        # Determine property indent inside this update item (e.g. item_indent + 2).
+        prop_indent = item_indent + 2
+        for bl in block_lines[1:]:
+            s = bl.lstrip(" ")
+            if s and not s.startswith("#"):
+                prop_indent = len(bl) - len(s)
+                break
+
+        # Collect directory / directories.
+        dirs: list[str] = []
+        dir_m = re.search(r'(?m)^[ \t-]*directory:\s*["\']?([^"\'#\n]+?)["\']?\s*(?:#.*)?$', block)
+        if dir_m:
+            dirs.append(_norm_dependabot_dir(dir_m.group(1)))
+        dirs_flow = re.search(r"(?m)^[ \t-]*directories:\s*\[([^\]]*)\]", block)
+        if dirs_flow:
+            for part in dirs_flow.group(1).split(","):
+                if part.strip():
+                    dirs.append(_norm_dependabot_dir(part))
+        else:
+            for bi, bl in enumerate(block_lines):
+                dm = re.match(r"^(\s*)(?:-\s+)?directories:\s*(?:#.*)?$", bl)
+                if not dm:
+                    continue
+                d_indent = len(dm.group(1)) + (2 if bl.lstrip(" ").startswith("- ") else 0)
+                for bj in range(bi + 1, len(block_lines)):
+                    s = block_lines[bj].lstrip(" ")
+                    if not s or s.startswith("#"):
+                        continue
+                    if len(block_lines[bj]) - len(s) <= d_indent:
+                        break
+                    im = re.match(r'^-\s*["\']?([^"\'#\n]+?)["\']?\s*(?:#.*)?$', s)
+                    if im:
+                        dirs.append(_norm_dependabot_dir(im.group(1)))
+
+        # Locate top-level `ignore:` key inside this update entry and check for unconditional `ty`.
+        ignore_start = None
+        ignore_end = None
+        ignore_item_indent = None
+        ignores_ty = False
+        for bi, bl in enumerate(block_lines):
+            im = re.match(r"^(\s*)ignore:\s*(?:#.*)?$", bl)
+            if im and len(im.group(1)) == prop_indent:
+                ignore_start = start + bi
+                ignore_end = end
+                for bj in range(bi + 1, len(block_lines)):
+                    s = block_lines[bj].lstrip(" ")
+                    if not s or s.startswith("#"):
+                        continue
+                    if len(block_lines[bj]) - len(s) <= prop_indent:
+                        ignore_end = start + bj
+                        break
+                # Parse individual `- ...` items within ignore_start+1 .. ignore_end
+                ig_lines = lines[ignore_start + 1:ignore_end]
+                ig_starts: list[int] = []
+                for k, il in enumerate(ig_lines):
+                    s = il.lstrip(" ")
+                    if not s or s.startswith("#"):
+                        continue
+                    ind = len(il) - len(s)
+                    if ignore_item_indent is None and s.startswith("- "):
+                        ignore_item_indent = ind
+                    if ignore_item_indent is not None and ind == ignore_item_indent and s.startswith("- "):
+                        ig_starts.append(k)
+                for k_idx, k_start in enumerate(ig_starts):
+                    k_end = ig_starts[k_idx + 1] if k_idx + 1 < len(ig_starts) else len(ig_lines)
+                    ig_chunk = "".join(ig_lines[k_start:k_end])
+                    dep_m = re.search(
+                        r'(?m)^[ \t-]*dependency-name:\s*["\']?([^"\'#\s]+)["\']?', ig_chunk
+                    )
+                    if dep_m and dep_m.group(1).lower() == "ty":
+                        restricted = re.search(r"(?m)^[ \t-]*(?:versions|update-types):", ig_chunk)
+                        if not restricted:
+                            ignores_ty = True
+                break
+
+        out.append({
+            "start": start,
+            "end": end,
+            "prop_indent": prop_indent,
+            "dirs": dirs,
+            "ignore_start": ignore_start,
+            "ignore_end": ignore_end,
+            "ignore_item_indent": ignore_item_indent,
+            "ignores_ty": ignores_ty,
+        })
+    return out
+
+
+def drift_dependabot(path: str, text: str, std: Standards, ty_dirs: set[str]) -> list[Finding]:
+    """Ensure `.github/dependabot.yml` ignores `ty` for every uv directory pinning `ty`."""
+    if not std.ty or not ty_dirs:
+        return []
+    out: list[Finding] = []
+    for blk in _dependabot_uv_blocks(text):
+        matched = [d for d in blk["dirs"] if d in ty_dirs]
+        if matched and not blk["ignores_ty"]:
+            out.append(Finding(
+                path, blk["start"] + 1, f"dependabot uv ({', '.join(matched)}) ignore",
+                "missing ty", "ignore ty (pinned in standards.toml)",
+            ))
+    return out
+
+
+def rewrite_dependabot(text: str, std: Standards, ty_dirs: set[str]) -> str:
+    """Add `dependency-name: ty` to `ignore:` in every matching uv Dependabot entry."""
+    if not std.ty or not ty_dirs:
+        return text
+    lines = text.splitlines(keepends=True)
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    blocks = _dependabot_uv_blocks(text)
+    changed = False
+    for blk in reversed(blocks):
+        if not any(d in ty_dirs for d in blk["dirs"]) or blk["ignores_ty"]:
+            continue
+        changed = True
+        if blk["ignore_start"] is not None:
+            ins = blk["ignore_end"]
+            while ins > blk["ignore_start"] + 1 and (
+                not lines[ins - 1].strip() or lines[ins - 1].lstrip().startswith("#")
+            ):
+                ins -= 1
+            ind = " " * (blk["ignore_item_indent"] if blk["ignore_item_indent"] is not None
+                         else blk["prop_indent"] + 2)
+            lines.insert(ins, f"{ind}- dependency-name: ty  # pinned in Deliverome-Project/.github standards.toml\n")
+        else:
+            ins = blk["end"]
+            while ins > blk["start"] + 1 and (
+                not lines[ins - 1].strip() or lines[ins - 1].lstrip().startswith("#")
+            ):
+                ins -= 1
+            p_ind = " " * blk["prop_indent"]
+            lines[ins:ins] = [
+                f"{p_ind}# ty is exact-pinned in Deliverome-Project/.github standards.toml; update there and fan out.\n",
+                f"{p_ind}ignore:\n",
+                f"{p_ind}  - dependency-name: ty\n",
+            ]
+    return "".join(lines) if changed else text
+
+
 def drift(files: dict[str, str], std: Standards, repo: str) -> list[Finding]:
     """Every disagreement between ``files`` ({path: text}) and the standard."""
     has_lock_paths = {str(PurePosixPath(p).parent) for p in files
                       if PurePosixPath(p).name == "uv.lock"}
+    ty_dirs = _ty_project_dirs(files)
     out: list[Finding] = drift_cloud_hook(files, std) if has_lock_paths else []
     for path, text in sorted(files.items()):
         name = PurePosixPath(path).name
         if path.startswith(".github/workflows/") and name.endswith((".yml", ".yaml")):
             out += drift_workflow(path, text, std, repo)
+        elif path in DEPENDABOT_FILES:
+            out += drift_dependabot(path, text, std, ty_dirs)
         elif name == "pyproject.toml":
             out += drift_pyproject(path, text, std, repo,
                                    str(PurePosixPath(path).parent) in has_lock_paths)
@@ -404,7 +605,7 @@ def local_files(root: Path) -> dict[str, str]:
 
 
 def rewrite_pyproject(text: str, want: str, uv_min: str, has_lock: bool,
-                      add_fresh: set[str], drop_expired: set[str]) -> str:
+                      add_fresh: set[str], drop_expired: set[str], ty: str = "") -> str:
     text = REQUIRES_PYTHON.sub(lambda m: m.group(1) + want, text)
     for sec, rx, repl in (
         ("tool.ruff", TARGET_VERSION, lambda m: f"{m.group(1)}3{want.split('.')[1]}{m.group(4)}"),
@@ -414,6 +615,10 @@ def rewrite_pyproject(text: str, want: str, uv_min: str, has_lock: bool,
         if span:
             a, b = span
             text = text[:a] + rx.sub(repl, text[a:b]) + text[b:]
+    if ty:
+        text = TY_DEPENDENCY.sub(
+            lambda m: f"{m.group(1)}{m.group(2)}=={ty}{m.group(4) or ''}{m.group(1)}", text
+        )
     if not has_lock:
         return text
     if _section(text, "tool.uv") is None:
@@ -499,6 +704,7 @@ def apply(files: dict[str, str], std: Standards, repo: str, add_fresh: set[str],
     dg = _guard()
     locked = {str(PurePosixPath(p).parent): {n.lower() for n, _ in dg.parse_uv(t).values()}
               for p, t in files.items() if PurePosixPath(p).name == "uv.lock"}
+    ty_dirs = _ty_project_dirs(files)
     out = {}
     if locked and std.hook_template:
         if files.get(HOOK) != std.ensure_uv():
@@ -514,10 +720,12 @@ def apply(files: dict[str, str], std: Standards, repo: str, add_fresh: set[str],
         want = std.python_for(repo, path)
         if path.startswith(".github/workflows/") and name.endswith((".yml", ".yaml")):
             new = rewrite_workflow(text, want, std.uv_minimum)
+        elif path in DEPENDABOT_FILES:
+            new = rewrite_dependabot(text, std, ty_dirs)
         elif name == "pyproject.toml":
             d = str(PurePosixPath(path).parent)
             new = rewrite_pyproject(text, want, std.uv_minimum, d in locked,
-                                    add_fresh & locked.get(d, set()), drop_expired)
+                                    add_fresh & locked.get(d, set()), drop_expired, ty=std.ty)
         elif name in {"ruff.toml", ".ruff.toml"}:
             new = rewrite_ruff(text, want)
         elif name == ".python-version":
@@ -766,6 +974,19 @@ def cloud_pin_problems(std: Standards) -> list[str]:
     return out
 
 
+def ty_pin_problems(std: Standards) -> list[str]:
+    """The pinned ty release must be out of its 7-day quarantine before fan-out."""
+    if not std.ty:
+        return []
+    floor = std.floor("pypi", "ty")
+    if floor and _pep440(floor.version) == _pep440(std.ty):
+        return []
+    t = _guard().release_time("pypi", "ty", std.ty)
+    if t and datetime.now(tz=UTC) - t < QUARANTINE:
+        return [f"[ty] version {std.ty} is under 7 days old: wait for the 7-day quarantine before fan-out"]
+    return []
+
+
 def stale_exceptions(files: dict[str, str], expired: set[str]) -> list[str]:
     out = []
     for path, text in files.items():
@@ -809,7 +1030,7 @@ def report_target(org: str, t: Target, std: Standards, expired: set[str]) -> dic
 def cmd_report(args, std: Standards) -> int:
     org = std.discovery.get("org", "Deliverome-Project")
     targets = discover(std, args.repo, log=lambda m: print(m, file=sys.stderr))
-    for problem in cloud_pin_problems(std):
+    for problem in cloud_pin_problems(std) + ty_pin_problems(std):
         print(f"warn: {problem}", file=sys.stderr)
     _, expired = quarantine_sets(std, floor_ages(std))
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -882,12 +1103,15 @@ def relock(root: Path, std: Standards, plan: Plan, pyproject_changed: set[str]) 
     """Re-lock every uv and Cargo lock under ``root``; record and police what moved."""
     tracked = _run(["git", "ls-files"], root).stdout.splitlines()
     moved: set[str] = set()
+    dg = _guard()
     for lock in [p for p in tracked if PurePosixPath(p).name == "uv.lock"]:
         d = root / PurePosixPath(lock).parent
         old = (root / lock).read_text()
         low = below_floors(old, "pypi", std)
+        old_pkgs = {n.lower(): v for n, v in dg.parse_uv(old).values()}
+        ty_upgrade = bool(std.ty and "ty" in old_pkgs and old_pkgs["ty"] != std.ty)
         project = str(PurePosixPath(lock).parent / "pyproject.toml").removeprefix("./")
-        if not low and project not in pyproject_changed:
+        if not low and not ty_upgrade and project not in pyproject_changed:
             continue
         if not shutil.which("uv"):
             plan.refusals.append(f"{lock}: uv is not installed")
@@ -895,12 +1119,17 @@ def relock(root: Path, std: Standards, plan: Plan, pyproject_changed: set[str]) 
         cmd = ["uv", "lock"]
         for name, _, f in low:
             cmd += ["--upgrade-package", f"{name}=={f.version}"]
+        if ty_upgrade:
+            cmd += ["--upgrade-package", f"ty=={std.ty}"]
         r = _run(cmd, d)
         if r.returncode != 0:
             plan.refusals.append(f"{lock}: `{' '.join(cmd)}` failed: {r.stderr.strip()[-400:]}")
             continue
         new = (root / lock).read_text()
-        expected, unexpected, removed = lock_changes(old, new, "pypi", {n.lower() for n, _, _ in low})
+        targets = {n.lower() for n, _, _ in low}
+        if std.ty and (ty_upgrade or project in pyproject_changed):
+            targets.add("ty")
+        expected, unexpected, removed = lock_changes(old, new, "pypi", targets)
         moved |= {n.lower() for n, _, _ in expected}
         plan.lock += [f"{lock}: {n} {a} -> {b}" for n, a, b in expected]
         plan.lock += [f"{lock}: dropped {n} {v}" for n, v in removed]
@@ -909,6 +1138,11 @@ def relock(root: Path, std: Standards, plan: Plan, pyproject_changed: set[str]) 
                                  "did not ask for (the lock re-resolved)")
         for n, v, f in below_floors(new, "pypi", std):
             plan.refusals.append(f"{lock}: {n} still {v} after re-locking (floor {f.version})")
+        if ty_upgrade:
+            new_pkgs = {n.lower(): v for n, v in dg.parse_uv(new).values()}
+            if new_pkgs.get("ty") != std.ty:
+                plan.refusals.append(f"{lock}: ty still {new_pkgs.get('ty')} after re-locking "
+                                     f"(standard {std.ty})")
         chk = _run(["uv", "lock", "--check"], d)
         plan.checks.append(f"{lock}: uv lock --check {'passed' if chk.returncode == 0 else 'FAILED'}")
         if chk.returncode != 0:
@@ -1066,7 +1300,7 @@ def cmd_fanout(args, std: Standards) -> int:
     targets = discover(std, args.repo, log=lambda m: print(m, file=sys.stderr))
     if args.branch:
         targets = [t for t in targets if t.branch in args.branch]
-    problems = cloud_pin_problems(std)
+    problems = cloud_pin_problems(std) + ty_pin_problems(std)
     if problems:
         print("\n".join(f"Refusing: {x}" for x in problems))
         return 1

@@ -376,6 +376,113 @@ def test_shipped_standard_pins_ty():
     assert st.load(ROOT / "standards.toml").ty
 
 
+def test_rewrite_pyproject_updates_ty_pin_only():
+    import dataclasses
+
+    std = dataclasses.replace(STD, ty="0.0.109")
+    text = (
+        '[project]\nrequires-python = ">=3.14"\n\n'
+        '[dependency-groups]\n'
+        'dev = [\n'
+        '    "pytest>=8",\n'
+        '    "ty==0.0.102",\n'
+        '    "ty>=0.0.90",\n'
+        '    "ty",\n'
+        '    \'ty[extra]==0.0.100; sys_platform == "linux"\',\n'
+        '    "typer>=0.12",\n'
+        '    "types-requests>=2",\n'
+        ']\n'
+    )
+    out = st.rewrite_pyproject(text, "3.14", "0.13.4", False, set(), set(), ty=std.ty)
+    assert '"ty==0.0.109"' in out
+    assert '\'ty[extra]==0.0.109; sys_platform == "linux"\'' in out
+    assert '"typer>=0.12"' in out
+    assert '"types-requests>=2"' in out
+    assert "0.0.102" not in out and "0.0.90" not in out and "0.0.100" not in out
+    assert [f for f in st.drift_pyproject("pyproject.toml", out, std, "x", False)
+            if f.what == "ty pin"] == []
+
+
+def test_dependabot_ty_ignore_drift_and_rewrite():
+    import dataclasses
+
+    std = dataclasses.replace(STD, ty="0.0.109")
+    py_with_ty = (
+        '[project]\nrequires-python = ">=3.14"\n'
+        '[dependency-groups]\ndev = ["ty==0.0.109"]\n'
+    )
+    dep_no_ignore = (
+        "version: 2\n"
+        "updates:\n"
+        "  - package-ecosystem: uv\n"
+        "    directory: /\n"
+        "    schedule:\n"
+        "      interval: monthly\n"
+        "    open-pull-requests-limit: 5\n"
+        "\n"
+        "  - package-ecosystem: uv\n"
+        "    directory: /envs/alphadia\n"
+        "    schedule:\n"
+        "      interval: weekly\n"
+        "\n"
+        "  - package-ecosystem: github-actions\n"
+        "    directory: /\n"
+        "    schedule:\n"
+        "      interval: monthly\n"
+    )
+    files = {"pyproject.toml": py_with_ty, ".github/dependabot.yml": dep_no_ignore}
+    findings = st.drift(files, std, "demo")
+    assert [(f.path, f.what, f.found) for f in findings] == [
+        (".github/dependabot.yml", "dependabot uv (/) ignore", "missing ty")
+    ]
+
+    edits = st.apply(files, std, "demo", set(), set())
+    assert ".github/dependabot.yml" in edits
+    rewritten = edits[".github/dependabot.yml"]
+    assert "    ignore:\n      - dependency-name: ty\n" in rewritten
+    # /envs/alphadia does not pin ty so only one ignore block is added
+    assert rewritten.count("dependency-name: ty") == 1
+    assert st.drift({**files, **edits}, std, "demo") == []
+    assert st.apply({**files, **edits}, std, "demo", set(), set()) == {}  # idempotent
+
+    # Appends cleanly when an ignore: section already exists
+    dep_existing_ignore = (
+        "version: 2\n"
+        "updates:\n"
+        "  - package-ecosystem: uv\n"
+        "    directory: /\n"
+        "    ignore:\n"
+        "      - dependency-name: numpy\n"
+    )
+    out2 = st.rewrite_dependabot(dep_existing_ignore, std, {"/"})
+    assert "      - dependency-name: numpy\n      - dependency-name: ty" in out2
+    assert st.drift_dependabot(".github/dependabot.yml", out2, std, {"/"}) == []
+
+    # A version-scoped ignore on ty does not satisfy the unconditional ignore requirement
+    dep_scoped_ignore = (
+        "version: 2\n"
+        "updates:\n"
+        "  - package-ecosystem: uv\n"
+        "    directory: /\n"
+        "    ignore:\n"
+        "      - dependency-name: ty\n"
+        "        versions: ['>=1']\n"
+    )
+    assert st.drift_dependabot(".github/dependabot.yml", dep_scoped_ignore, std, {"/"})
+
+
+def test_ty_pin_quarantine_check(monkeypatch):
+    import dataclasses
+    from datetime import UTC, datetime, timedelta
+
+    fresh = datetime.now(tz=UTC) - timedelta(days=2)
+    old = datetime.now(tz=UTC) - timedelta(days=10)
+    monkeypatch.setattr(st._guard(), "release_time", lambda *a: fresh)
+    assert "under 7 days" in st.ty_pin_problems(dataclasses.replace(STD, ty="0.0.115"))[0]
+    monkeypatch.setattr(st._guard(), "release_time", lambda *a: old)
+    assert st.ty_pin_problems(dataclasses.replace(STD, ty="0.0.109")) == []
+
+
 def test_node_ruff_and_modal_standards():
     std = st.Standards("3.14", "0.13.4", (), (), {}, node_major="26", ruff_minimum="0.17.2", modal_minimum="1.6.0")
     uv_lock_bad = (

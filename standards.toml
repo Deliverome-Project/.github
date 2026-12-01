@@ -22,8 +22,10 @@ cloud = "0.13.4"
 [ty]
 # The exact ty (Astral's type checker) a project pins when it type-checks with ty: every
 # pyproject.toml that lists ty as a dependency must say "ty==<version>", so all repositories
-# check against the same rules. At least 7 days old, like any locked release.
-version = "0.0.102"
+# check against the same rules. Individual repos ignore `ty` in `.github/dependabot.yml`, and
+# `.github/workflows/ty-standards-update.yml` opens a single PR here once a newer release is
+# at least 7 days old.
+version = "0.0.109"
 
 [node]
 # Major Node.js release every repo with .nvmrc or setup-node workflows targets.
