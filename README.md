@@ -63,7 +63,7 @@ security@deliverome.org through the security digest's topic when anything drifts
 
 ## Shared tool standards (`ty`, `node`, `ruff`, `modal`)
 
-- `[ty] version`: exact [ty](https://github.com/astral-sh/ty) release pinned in every `pyproject.toml` that depends on `ty` (`ty==<version>`).
+- `[ty] version`: exact [ty](https://github.com/astral-sh/ty) release pinned in every `pyproject.toml` that depends on `ty` (`ty==<version>`). Individual repositories must ignore `ty` under their `uv` entry in `.github/dependabot.yml` (enforced by `standards.py drift` and added automatically by `fanout`), so Dependabot never opens competing per-repo `ty` PRs that fight `standards.toml`. Instead, `.github/workflows/ty-standards-update.yml` runs weekly here, checks PyPI for the newest `ty` release at least 7 days old, and opens a single PR bumping `standards.toml`; once merged, `python scripts/standards.py fanout` rolls the new pin and `uv.lock` update out across every repository.
 - `[node] major`: major Node.js version enforced across `.nvmrc` files and `setup-node` `node-version:` pins.
 - `[ruff] minimum` & `[modal] minimum`: minimum locked versions enforced against `uv.lock` whenever a repo locks `ruff` or `modal`.
 
