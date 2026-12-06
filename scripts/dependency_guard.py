@@ -379,6 +379,83 @@ def modal_hygiene_violations(root: Path = Path("."), tracked: list[str] | None =
     return violations
 
 
+def _xy_version(raw: str) -> str | None:
+    m = re.match(r"^\s*(3\.\d+)(?:\.\d+)?\s*$", raw)
+    return m.group(1) if m else None
+
+
+def modal_image_python_violations(
+    base_ref: str,
+    root: Path = Path("."),
+    changed: list[str] | None = None,
+    repo: str | None = None,
+) -> list[str]:
+    """Fail if an added/modified Modal app pins a container Python older than standards.toml.
+
+    Older Debian/Python Modal base images (e.g. 3.11/3.12 on Bookworm) ship OpenSSL 3.0 without
+    post-quantum TLS (X25519MLKEM768). Only checks files added or modified relative to
+    ``base_ref`` so historical scripts already on main do not block unrelated PRs, and honors
+    ``[[exceptions]]`` in ``standards.toml``.
+    """
+    if changed is None:
+        diff = _git("diff", "--name-only", "--diff-filter=AM", base_ref, "HEAD")
+        if diff.returncode != 0:
+            return []
+        changed = diff.stdout.splitlines()
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import standards
+
+    std = standards.load(STANDARDS_FILE)
+    repo_name = repo or os.environ.get("GITHUB_REPOSITORY", "").rsplit("/", 1)[-1] or root.resolve().name
+    violations: list[str] = []
+
+    for rel in sorted(changed):
+        if not rel.endswith(".py"):
+            continue
+        p = root / rel
+        if not p.is_file():
+            continue
+        try:
+            text = p.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if "debian_slim" not in text and "add_python" not in text:
+            continue
+        try:
+            tree = ast.parse(text, filename=rel)
+        except SyntaxError:
+            continue
+        expected = std.python_for(repo_name, rel)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                continue
+            attr = node.func.attr
+            arg_node: ast.AST | None = None
+            arg_label = ""
+            if attr == "debian_slim":
+                arg_node = next((kw.value for kw in node.keywords if kw.arg == "python_version"), None)
+                if arg_node is None and node.args:
+                    arg_node = node.args[0]
+                arg_label = "python_version"
+            elif attr == "from_registry":
+                arg_node = next((kw.value for kw in node.keywords if kw.arg == "add_python"), None)
+                arg_label = "add_python"
+            else:
+                continue
+            if not (isinstance(arg_node, ast.Constant) and isinstance(arg_node.value, str)):
+                continue
+            found = _xy_version(arg_node.value)
+            if found and found != expected:
+                violations.append(
+                    f"modal python version: {rel}:{node.lineno}: {attr}({arg_label}={arg_node.value!r}) "
+                    f"targets Python {found}, expected {expected} (Python {std.python} / OpenSSL 3.5+ "
+                    "required for post-quantum TLS X25519MLKEM768 with Modal; add an [[exceptions]] "
+                    "entry in Deliverome-Project/.github standards.toml if an older Python is required)"
+                )
+    return violations
+
+
 def standards_drift() -> list[str]:
     """Python/uv pins that disagree with standards.toml, as error lines."""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -433,6 +510,7 @@ def main() -> int:
 
     if os.environ.get("CHECK_STANDARDS", "true").lower() != "false":
         errors += standards_drift()
+        errors += modal_image_python_violations(base_ref)
     errors += modal_hygiene_violations(Path("."))
     errors += pickle_model_violations(base_ref)
 

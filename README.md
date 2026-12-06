@@ -87,7 +87,12 @@ A reusable workflow that fails a pull request when it
 5. **bakes local secrets into a Modal image**: statically parses tracked `.py` files and fails
    if any `add_local_dir` copies the repo root without ignoring `.env`, `.env.*`, and
    `**/wrangler.toml`, or if `add_local_file` copies `.env` or `wrangler.toml`.
-6. **adds or modifies a pickle-based model file** (`.joblib`, `.pkl`, `.pickle`, `.dill`,
+6. **pins an outdated Python in a newly added or modified Modal image**: statically parses
+   added/modified `.py` files and fails if `modal.Image.debian_slim(python_version=...)` or
+   `modal.Image.from_registry(..., add_python=...)` disagrees with `[python] version` in
+   `standards.toml` (honoring `[[exceptions]]`). Keeping Modal containers on Python 3.14+
+   (OpenSSL 3.5+) ensures post-quantum TLS (`X25519MLKEM768`) with Modal and AWS.
+7. **adds or modifies a pickle-based model file** (`.joblib`, `.pkl`, `.pickle`, `.dill`,
    `.cloudpickle`): blocks unsafe/unreviewable serialized models in Git (existing historical
    files on `main` are grandfathered so unrelated PRs stay unblocked). Store trained models
    in versioned S3 with a JSON manifest in Git, or use safe formats (`skops`, ONNX,
@@ -148,8 +153,9 @@ BASE_SHA=origin/main python scripts/dependency_guard.py
 ## Trust-store check (pre-push hook)
 
 `scripts/trust_store_check.py` blocks a push while the machine still trusts a compromised CA
-root (matched by SHA-256, in the macOS, Homebrew, Linux and repo `.venv` certifi bundles) or
-runs a uv older than its fixed release. It prints the fix for each finding. Add it to a
+root (matched by SHA-256, in the macOS, Homebrew, Linux and repo `.venv` certifi bundles),
+runs a uv older than its fixed release, or has a repo `.venv` linking OpenSSL < 3.5.0 (which
+lacks post-quantum TLS `X25519MLKEM768` support). It prints the fix for each finding. Add it to a
 repo's `.pre-commit-config.yaml`:
 
 ```yaml

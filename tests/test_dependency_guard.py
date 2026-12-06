@@ -284,3 +284,55 @@ def test_pickle_models_blocked_when_added_or_modified_not_legacy(tmp_path, monke
     git("add", ".")
     git("commit", "-qm", "modify legacy joblib")
     assert dg.main() == 1
+
+
+def test_modal_image_python_violations_enforces_standard_and_honors_exceptions(tmp_path):
+    (tmp_path / "bad_slim.py").write_text(
+        'import modal\nimage = modal.Image.debian_slim(python_version="3.12")\n'
+    )
+    (tmp_path / "bad_pos.py").write_text(
+        'import modal\nimage = modal.Image.debian_slim("3.11.9")\n'
+    )
+    (tmp_path / "bad_registry.py").write_text(
+        'import modal\nimage = modal.Image.from_registry("rocker/r-ver:4.6.1", add_python="3.12")\n'
+    )
+    (tmp_path / "good_314.py").write_text(
+        'import modal\nimage = modal.Image.debian_slim(python_version="3.14")\n'
+    )
+    (tmp_path / "good_default.py").write_text(
+        'import modal\nimage = modal.Image.debian_slim()\n'
+    )
+    (tmp_path / "good_registry.py").write_text(
+        'import modal\nimage = modal.Image.from_registry("rocker/r-ver:4.6.1", add_python="3.14")\n'
+    )
+    # Exempted path under deliverome-internal envs/alphadia (3.12 exception in standards.toml)
+    exempt_dir = tmp_path / "envs" / "alphadia"
+    exempt_dir.mkdir(parents=True)
+    (exempt_dir / "modal_app.py").write_text(
+        'import modal\nimage = modal.Image.debian_slim(python_version="3.12")\n'
+    )
+
+    changed = [
+        "bad_slim.py",
+        "bad_pos.py",
+        "bad_registry.py",
+        "good_314.py",
+        "good_default.py",
+        "good_registry.py",
+        "envs/alphadia/modal_app.py",
+    ]
+    violations = dg.modal_image_python_violations(
+        "HEAD~1", root=tmp_path, changed=changed, repo="deliverome-internal"
+    )
+    assert len(violations) == 3
+    assert any("bad_slim.py" in v and "3.12" in v and "3.14" in v for v in violations)
+    assert any("bad_pos.py" in v and "3.11" in v and "3.14" in v for v in violations)
+    assert any("bad_registry.py" in v and "add_python" in v for v in violations)
+    assert not any("envs/alphadia/modal_app.py" in v for v in violations)
+
+    assert dg.modal_image_python_violations(
+        "HEAD~1",
+        root=tmp_path,
+        changed=["good_314.py", "good_default.py", "good_registry.py", "envs/alphadia/modal_app.py"],
+        repo="deliverome-internal",
+    ) == []
