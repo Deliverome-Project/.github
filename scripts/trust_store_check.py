@@ -31,6 +31,8 @@ COMPROMISED_ROOTS = {
     "d7a7a0fb5d7e2731d771e9484ebcdef71d5f0c3e0a2948782bc83ee0ea699ef4": "AAA Certificate Services",
 }
 MIN_UV = (0, 13, 4)
+# OpenSSL 3.5+ negotiates post-quantum hybrid TLS (X25519MLKEM768) by default.
+MIN_OPENSSL = (3, 5, 0)
 
 BUNDLES = [
     "/etc/ssl/cert.pem",  # macOS built-in curl, git, python3, openssl
@@ -87,6 +89,29 @@ def uv_version() -> tuple[int, ...] | None:
     return tuple(int(x) for x in m.groups()) if m else None
 
 
+def venv_openssl_version() -> tuple[tuple[int, ...], str] | None:
+    """Return ((major, minor, patch), banner) for this repo's .venv Python, or None if absent."""
+    candidates = [".venv/bin/python", ".venv/Scripts/python.exe"]
+    py = next((p for p in candidates if os.path.isfile(p)), None)
+    if not py:
+        return None
+    res = subprocess.run(
+        [
+            py,
+            "-c",
+            "import ssl; print(ssl.OPENSSL_VERSION); print('.'.join(map(str, ssl.OPENSSL_VERSION_INFO[:3])))",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+    if res.returncode != 0 or len(lines) < 2:
+        return None
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)$", lines[1])
+    return (tuple(int(x) for x in m.groups()), lines[0]) if m else None
+
+
 def main() -> int:
     problems = []
     for path in bundle_paths():
@@ -105,12 +130,22 @@ def main() -> int:
             f"uv {have} trusts the compromised CAs (fixed in {need}).\n"
             "    Fix: brew upgrade uv   (or `uv self update` if you did not install it with brew)"
         )
+    ossl = venv_openssl_version()
+    if ossl is not None:
+        ver, banner = ossl
+        need = ".".join(map(str, MIN_OPENSSL))
+        if not banner.startswith("OpenSSL ") or ver < MIN_OPENSSL:
+            problems.append(
+                f".venv Python links {banner} (need OpenSSL >= {need} for post-quantum TLS "
+                "X25519MLKEM768 with Modal, AWS, and Cloudflare).\n"
+                "    Fix: uv python install 3.14 && uv sync --locked"
+            )
     if not problems:
-        print("Trust stores OK: no compromised CA roots found.")
+        print("Trust stores & TLS OK: no compromised CA roots found and OpenSSL supports PQ TLS.")
         return 0
-    print("Your machine still trusts certificates from a compromised certificate authority")
-    print("(eMudhra, October 2026), so its connections can be impersonated. Push blocked until")
-    print("fixed; do not work around this by turning off certificate verification.\n")
+    print("Local TLS security check failed (compromised CA roots or outdated OpenSSL without")
+    print("post-quantum TLS). Push blocked until fixed; do not work around this by turning off")
+    print("certificate verification.\n")
     for p in problems:
         print(f"  - {p}\n")
     return 1
