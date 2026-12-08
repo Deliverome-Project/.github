@@ -67,6 +67,31 @@ security@deliverome.org through the security digest's topic when anything drifts
 - `[node] major`: major Node.js version enforced across `.nvmrc` files and `setup-node` `node-version:` pins.
 - `[ruff] minimum` & `[modal] minimum`: minimum locked versions enforced against `uv.lock` whenever a repo locks `ruff` or `modal`.
 
+## Terraform (`[terraform]`)
+
+`[terraform] version` is the exact Terraform CLI. `standards.py drift`, which the dependency
+guard runs on every pull request, fails a repository where:
+
+- a module's `required_version` is anything but that exact version, or a
+  `.terraform-version` file disagrees;
+- a provider in `required_providers` is not pinned to one exact version, or its
+  `.terraform.lock.hcl` records a different one;
+- `[terraform.providers]` lists versions and a module pins a provider or version not in
+  that list (a pin and lock bumped together still fail);
+- CI runs `hashicorp/setup-terraform` from a tag instead of a commit SHA, or with another
+  `terraform_version`;
+- a repository that uses setup-terraform lets Dependabot update it.
+
+`scripts/terraform_standards.py` holds the rules. Fan-out does not rewrite Terraform:
+findings are listed as "fix by hand", since a new pin needs `terraform init` and a re-lock.
+
+**Freeze (HCSEC-2026-64, 2026-12-08).** HashiCorp's CI was compromised on 2026-12-05,
+possibly including the credentials that sign Terraform and its providers. `reason` records
+it, and `[terraform.providers]` allows only the versions locked before then. Lift it once
+HashiCorp confirms its signing keys are rotated: add the new versions (or drop the table),
+clear `reason`, and bump `version` if needed. Every repository's next pull request then
+enforces the new pins.
+
 ## Dependency guard & Modal secret hygiene
 
 A reusable workflow that fails a pull request when it
