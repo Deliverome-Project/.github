@@ -39,6 +39,21 @@ minimum = "0.17.2"
 # Minimum locked Modal SDK version across repositories that lock modal in uv.lock.
 minimum = "1.6.0"
 
+[terraform]
+# The exact Terraform CLI every module's `required_version` names, that setup-terraform
+# installs in CI and that any `.terraform-version` file holds. Every provider in
+# `required_providers` is pinned to one exact version, which its `.terraform.lock.hcl`
+# also records, and Dependabot ignores hashicorp/setup-terraform: Terraform is bumped here.
+version = "1.17.1"
+reason = "HCSEC-2026-64 freeze: HashiCorp CI compromise (2026-12-05); no upgrades until HashiCorp confirms its signing keys are rotated"
+
+[terraform.providers]
+# The only provider versions a module may pin. All were locked before 2026-12-05. To lift
+# the freeze, add the new versions here (or drop this table) once HashiCorp gives the
+# all-clear, and clear `reason` above.
+"hashicorp/aws" = ["6.71.0", "6.73.0"]
+"hashicorp/archive" = ["2.8.1"]
+
 # Security floors: the lowest version any lockfile may pin. A version exactly on its floor
 # is exempt from the 7-day age rule, since the fix may be days old. `ecosystem` is pypi,
 # crates, npm or cran (R, renv.lock).

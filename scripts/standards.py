@@ -51,6 +51,10 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path, PurePosixPath
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import terraform_standards  # noqa: E402
 DEFAULT_STANDARDS = HERE.parent / "standards.toml"
 # Claude Code cloud sessions ship an older uv than required-version allows; this hook installs
 # the standard's. Managed: the template lives beside standards.toml and every copy must match.
@@ -103,6 +107,10 @@ class Standards:
     node_major: str = ""  # major Node.js version (.nvmrc, setup-node); "" when unset
     ruff_minimum: str = ""  # minimum locked ruff in uv.lock; "" when unset
     modal_minimum: str = ""  # minimum locked modal in uv.lock; "" when unset
+    terraform: str = ""  # exact Terraform CLI every module requires; "" when unset
+    # {provider source: allowed exact versions}; empty allows any exact, locked version
+    terraform_providers: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    terraform_reason: str = ""  # why the Terraform pins are what they are (e.g. a freeze)
 
     def ensure_uv(self) -> str:
         """The managed ensure-uv.sh, with this standard's uv versions filled in."""
@@ -145,6 +153,12 @@ def load(path: Path | str | None = None) -> Standards:
         node_major=str(data.get("node", {}).get("major", "")),
         ruff_minimum=data.get("ruff", {}).get("minimum", ""),
         modal_minimum=data.get("modal", {}).get("minimum", ""),
+        terraform=data.get("terraform", {}).get("version", ""),
+        terraform_providers=tuple(
+            (source.lower(), tuple(versions))
+            for source, versions in data.get("terraform", {}).get("providers", {}).items()
+        ),
+        terraform_reason=data.get("terraform", {}).get("reason", ""),
     )
 
 
@@ -177,6 +191,8 @@ def relevant(path: str) -> bool:
     """Files drift and fan-out read."""
     name = PurePosixPath(path).name
     if path.startswith(".github/workflows/") and name.endswith((".yml", ".yaml")):
+        return True
+    if terraform_standards.relevant(path):
         return True
     return path in {HOOK, SETTINGS, *DEPENDABOT_FILES} or name in {
         "pyproject.toml", ".python-version", ".nvmrc", "ruff.toml", ".ruff.toml"}
@@ -585,6 +601,8 @@ def drift(files: dict[str, str], std: Standards, repo: str) -> list[Finding]:
             out += drift_nvmrc(path, text, std)
         elif name == "uv.lock":
             out += drift_uv_lock_tools(path, text, std)
+    out += [Finding(*f) for f in terraform_standards.drift(
+        files, std.terraform, dict(std.terraform_providers), std.terraform_reason)]
     return out
 
 
