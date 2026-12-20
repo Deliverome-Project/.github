@@ -25,7 +25,7 @@ cloud = "0.13.4"
 # check against the same rules. Individual repos ignore `ty` in `.github/dependabot.yml`, and
 # `.github/workflows/ty-standards-update.yml` opens a single PR here once a newer release is
 # at least 7 days old.
-version = "0.0.109"
+version = "0.0.114"
 
 [node]
 # Major Node.js release every repo with .nvmrc or setup-node workflows targets.
